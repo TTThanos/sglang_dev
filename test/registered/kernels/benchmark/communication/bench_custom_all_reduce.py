@@ -13,8 +13,9 @@ import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.jit.benchmark.utils import get_benchmark_range, multigpu_bench_main
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl
-from sglang.kernels.ops.communication.mp import register_comm_cleanup
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
+from sglang.srt.runtime_context import get_parallel
+from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=120,
@@ -22,7 +23,6 @@ register_cuda_ci(
     runner_config="1-gpu-large",
     disabled="requires multi-GPU, self-skips in CI",
 )
-register_amd_ci(est_time=120, stage="jit-kernel-benchmark", runner_config="amd")
 
 
 # ---------------------------------------------------------------------------
@@ -34,7 +34,7 @@ DTYPE_ITEMSIZE = DTYPE.itemsize
 MESSAGE_SIZES_KB = [2**x for x in range(2, 17)]
 MESSAGE_SIZES_KB += [192, 384, 640, 768, 896, 1536, 3072]
 MESSAGE_SIZES_KB.sort()
-WORLD_SIZES = list(range(2, 9))
+WORLD_SIZES = list(range(2, 9)) + [16]
 MAX_BYTES = max(MESSAGE_SIZES_KB) * 1024
 # trtllm allreduce_fusion only supports these world sizes.
 FI_SUPPORTED_WORLD_SIZES = (2, 4, 8)
@@ -61,6 +61,7 @@ def _init_cpu_group() -> dist.ProcessGroup:
         local_rank=local_rank,
         backend="nccl",
     )
+    get_parallel().override_permanently(world_group=coord)
     atexit.register(dist.destroy_process_group)
     torch.cuda.set_stream(torch.cuda.Stream())
     return coord.cpu_group
@@ -234,7 +235,7 @@ def _init_all_backends() -> None:
 
 
 @marker.parametrize("message_KB", MESSAGE_SIZES_KB)
-@marker.benchmark("provider", PROVIDERS)
+@marker.benchmark("provider", PROVIDERS, gate=["jit-eager", "jit-graph"])
 def benchmark(message_KB: int, provider: str):
     cpu_group = _init_cpu_group()
     gpu_group = _init_nccl_group()
@@ -246,7 +247,7 @@ def benchmark(message_KB: int, provider: str):
         )
     if provider == "aot" and world_size not in AOT_SUPPORTED_WORLD_SIZES:
         marker.skip(
-            f"AOT custom_all_reduce needs world_size in " f"{AOT_SUPPORTED_WORLD_SIZES}"
+            f"AOT custom_all_reduce needs world_size in {AOT_SUPPORTED_WORLD_SIZES}"
         )
     _init_all_backends()
     backend = BACKEND_FACTORY[provider]()

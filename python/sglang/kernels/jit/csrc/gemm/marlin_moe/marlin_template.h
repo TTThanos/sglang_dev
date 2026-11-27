@@ -31,6 +31,8 @@
       std::is_same<scalar_t, half>::value || std::is_same<scalar_t, nv_bfloat16>::value, \
       "only float16 and bfloat16 is supported");
 
+namespace sglang {
+
 namespace device::marlin_moe {
 using namespace device::marlin;
 
@@ -51,7 +53,12 @@ template <
                                          // fetch pipeline
     const int group_blocks,              // number of consecutive 16x16 blocks
                                          // with a separate quantization scale
-    const bool is_zp_float               // is zero point of float16 type?
+    const bool is_zp_float,              // is zero point of float16 type?
+    const bool kIsEP,                    // expert parallelism
+    const bool kHasBias,                 // has per-expert bias
+    const bool kExpertIdsAreSorted,      // sorted block expert IDs
+    const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
+    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
     >
 __global__ void Marlin(
     const int4* __restrict__ A,                              // fp16 input matrix of shape mxk
@@ -82,6 +89,27 @@ __global__ void Marlin(
 }  // namespace device::marlin_moe
 
 #else
+
+template <bool kExpertIdsAreSorted, int kMoeBlockSize>
+__device__ __forceinline__ void zero_inactive_output_rows(
+    int4* __restrict__ output,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    int num_blocks,
+    int num_routes,
+    int row_vectors) {
+  for (int block = blockIdx.x; block < num_blocks; block += gridDim.x) {
+    if constexpr (!kExpertIdsAreSorted) {
+      if (expert_ids[block] != -1) continue;
+    }
+    for (int offset = threadIdx.x; offset < kMoeBlockSize * row_vectors; offset += blockDim.x) {
+      int route = sorted_token_ids[block * kMoeBlockSize + offset / row_vectors];
+      if (route < num_routes) {
+        output[static_cast<int64_t>(route) * row_vectors + offset % row_vectors] = {0, 0, 0, 0};
+      }
+    }
+  }
+}
 
 // m16n8k16 tensor core mma instruction with fp16 inputs and fp32
 // output/accumulation.
@@ -292,7 +320,12 @@ template <
                                          // fetch pipeline
     const int group_blocks,              // number of consecutive 16x16 blocks
                                          // with a separate quantization scale
-    const bool is_zp_float               // is zero point of float16 type?
+    const bool is_zp_float,              // is zero point of float16 type?
+    const bool kIsEP,                    // expert parallelism
+    const bool kHasBias,                 // has per-expert bias
+    const bool kExpertIdsAreSorted,      // sorted block expert IDs
+    const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
+    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
     >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -347,6 +380,8 @@ __global__ void Marlin(
   static constexpr auto s_type = host::ScalarType::from_id(s_type_id);
   if constexpr (w_type == host::kFE2M1f) {
     static_assert(s_type == host::kFE4M3fn && group_blocks == 1 || s_type == host::kFE8M0fnu && group_blocks == 2);
+  } else if constexpr (w_type == host::kFE4M3fn && s_type == host::kFE8M0fnu) {
+    static_assert(group_blocks == 2);
   } else if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
     static_assert(s_type == host::kBFloat16);
   } else if constexpr (std::is_same<scalar_t, half>::value) {
@@ -357,8 +392,9 @@ __global__ void Marlin(
   constexpr bool is_int_type =
       w_type == host::kU4 || w_type == host::kU8 || w_type == host::kU4B8 || w_type == host::kU8B128;
   constexpr bool is_8bit_scale = s_type.size_bits() == 8;
-  // see comments of dequant.h for more details
-  constexpr bool dequant_skip_flop = w_type == host::kFE4M3fn || w_type == host::kFE2M1f && s_type == host::kFE4M3fn ||
+  // MXFP8 E8M0 scales do not absorb the FP8 exponent bias; keep the dequant flop.
+  constexpr bool dequant_skip_flop = (w_type == host::kFE4M3fn && s_type != host::kFE8M0fnu) ||
+                                     w_type == host::kFE2M1f && s_type == host::kFE4M3fn ||
                                      has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
                                      has_zp && !is_zp_float && !(w_type == host::kU8);
 
@@ -375,14 +411,71 @@ __global__ void Marlin(
       is_zp_float ? prob_n * prob_k / group_size / 8 : prob_n * prob_k / group_size / (pack_factor * 4);
   const int b_bias_expert_stride = prob_n / 8;
 
-  int num_tokens_past_padded = num_tokens_past_padded_ptr[0];
-  int parallel = num_tokens_past_padded / moe_block_size;
-  int num_valid_blocks = parallel;
-  for (int i = 0; i < parallel; i++) {
-    if (expert_ids_ptr[i] == -1) num_valid_blocks--;
+  static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
+  int num_tokens_past_padded;
+  int inactive_prefix_blocks = 0;
+  if constexpr (kHasInactivePrefixCount) {
+    // One aligned transaction publishes both quantities without a dependent head-ID load.
+    const int2 counts = __ldg(reinterpret_cast<const int2*>(num_tokens_past_padded_ptr));
+    num_tokens_past_padded = counts.x;
+    inactive_prefix_blocks = counts.y;
+  } else {
+    num_tokens_past_padded = num_tokens_past_padded_ptr[0];
   }
-  int num_invalid_blocks = parallel - num_valid_blocks;
-  parallel = num_valid_blocks;
+  int parallel = num_tokens_past_padded / moe_block_size;
+  if (parallel == 0) return;
+  int num_invalid_blocks = 0;
+  if constexpr (kHasInactivePrefixCount) {
+    if (inactive_prefix_blocks > 0) {
+      if constexpr (kZeroInactiveOutput) {
+        zero_inactive_output_rows<true, moe_block_size>(
+            C, sorted_token_ids_ptr, expert_ids_ptr, inactive_prefix_blocks, prob_m * top_k, prob_n / 8);
+      }
+      parallel -= inactive_prefix_blocks;
+      if (parallel == 0) return;
+      expert_ids_ptr += inactive_prefix_blocks;
+      sorted_token_ids_ptr += inactive_prefix_blocks * moe_block_size;
+    }
+  } else if constexpr (kExpertIdsAreSorted) {
+    if (expert_ids_ptr[0] < 0) {
+      // Only the used prefix is sorted; allocated tail entries are undefined.
+      int first = 0;
+      int last = parallel;
+      while (first < last) {
+        int middle = first + (last - first) / 2;
+        if (expert_ids_ptr[middle] < 0)
+          first = middle + 1;
+        else
+          last = middle;
+      }
+      if constexpr (kZeroInactiveOutput) {
+        // Preserve the original route table until its inactive destinations are written.
+        zero_inactive_output_rows<true, moe_block_size>(
+            C, sorted_token_ids_ptr, expert_ids_ptr, first, prob_m * top_k, prob_n / 8);
+      }
+      parallel -= first;
+      if (parallel == 0) return;
+      expert_ids_ptr += first;
+      sorted_token_ids_ptr += first * moe_block_size;
+    }
+  } else {
+    // Generic and EP callers may have scattered inactive blocks.
+    for (int i = threadIdx.x % 32; i < parallel; i += 32) {
+      num_invalid_blocks += expert_ids_ptr[i] == -1;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) {
+      num_invalid_blocks += __shfl_xor_sync(0xffffffff, num_invalid_blocks, offset);
+    }
+    if constexpr (kZeroInactiveOutput) {
+      if (num_invalid_blocks > 0) {
+        zero_inactive_output_rows<false, moe_block_size>(
+            C, sorted_token_ids_ptr, expert_ids_ptr, parallel, prob_m * top_k, prob_n / 8);
+      }
+    }
+    parallel -= num_invalid_blocks;
+    if (parallel == 0) return;
+  }
 
   int k_tiles = prob_k / 16 / thread_k_blocks;
   int n_tiles = prob_n / 16 / thread_n_blocks;
@@ -510,22 +603,27 @@ __global__ void Marlin(
     if (par_id >= parallel) return;
 
     old_expert_id = expert_id;
-    if (num_invalid_blocks > 0) {
-      int skip_count = block_id == -1 ? par_id : 0;
-      block_id++;
-      for (int i = block_id; i < num_tokens_past_padded / moe_block_size; i++) {
-        expert_id = expert_ids_ptr[i];
-        if (expert_id != -1) {
-          if (skip_count == 0) {
-            block_id = i;
-            break;
-          };
-          skip_count--;
-        };
-      }
-    } else {
+    if constexpr (kExpertIdsAreSorted) {
       block_id = par_id;
       expert_id = expert_ids_ptr[block_id];
+    } else {
+      if (num_invalid_blocks > 0) {
+        int skip_count = block_id == -1 ? par_id : 0;
+        block_id++;
+        for (int i = block_id; i < num_tokens_past_padded / moe_block_size; i++) {
+          expert_id = expert_ids_ptr[i];
+          if (expert_id != -1) {
+            if (skip_count == 0) {
+              block_id = i;
+              break;
+            };
+            skip_count--;
+          };
+        }
+      } else {
+        block_id = par_id;
+        expert_id = expert_ids_ptr[block_id];
+      }
     }
 
     if constexpr (w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
@@ -541,7 +639,7 @@ __global__ void Marlin(
     if constexpr (has_act_order) {
       g_idx += (expert_id - old_expert_id) * prob_k;
     }
-    if (has_bias) {
+    if constexpr (kHasBias) {
       b_bias_ptr += (expert_id - old_expert_id) * b_bias_expert_stride;
     }
 
@@ -1536,12 +1634,14 @@ __global__ void Marlin(
           res = __hmul2(res, global_scale);
         }
       }
-      if (has_bias && last) {
-        scalar_t2 tmp_bias = b_bias[0];
-        if constexpr (m_block_size_8) {
-          tmp_bias = Dtype::num2num2(reinterpret_cast<scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]);
+      if constexpr (kHasBias) {
+        if (last) {
+          scalar_t2 tmp_bias = b_bias[0];
+          if constexpr (m_block_size_8) {
+            tmp_bias = Dtype::num2num2(reinterpret_cast<scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]);
+          }
+          res = __hadd2(res, tmp_bias);
         }
-        res = __hadd2(res, tmp_bias);
       }
 
       if constexpr (m_block_size_8) {
@@ -1754,10 +1854,12 @@ __global__ void Marlin(
 
       thread_block_reduce();
 
-      if (has_bias && last) {
-        __syncthreads();
-        cp_async4_pred(&sh_bias[bias_sh_wr], &b_bias_ptr[bias_gl_rd], threadIdx.x < 16 * thread_n_blocks / 8);
-        cp_async_fence();
+      if constexpr (kHasBias) {
+        if (last) {
+          __syncthreads();
+          cp_async4_pred(&sh_bias[bias_sh_wr], &b_bias_ptr[bias_gl_rd], threadIdx.x < 16 * thread_n_blocks / 8);
+          cp_async_fence();
+        }
       }
 
       if constexpr (!has_act_order && group_blocks == -1 && (has_zp && dequant_skip_flop || !has_zp)) {
@@ -1813,12 +1915,14 @@ __global__ void Marlin(
         barrier_release(&locks[locks_off], last);
       }
 
-      if (has_bias && last) {
-        cp_async_wait<0>();
-        __syncthreads();
-        reinterpret_cast<int4*>(&frag_bias)[0] = sh_bias[bias_sh_rd];
-        reinterpret_cast<int4*>(&frag_bias)[1] = sh_bias[bias_sh_rd + 4];
-        __syncthreads();
+      if constexpr (kHasBias) {
+        if (last) {
+          cp_async_wait<0>();
+          __syncthreads();
+          reinterpret_cast<int4*>(&frag_bias)[0] = sh_bias[bias_sh_rd];
+          reinterpret_cast<int4*>(&frag_bias)[1] = sh_bias[bias_sh_rd + 4];
+          __syncthreads();
+        }
       }
 
       if (use_atomic_add && slice_count > 1 && slice_idx != 0) wait_negative_and_add(&locks[locks_off]);
@@ -1889,3 +1993,5 @@ __global__ void Marlin(
 }  // namespace device::marlin_moe
 
 #endif
+
+}  // namespace sglang

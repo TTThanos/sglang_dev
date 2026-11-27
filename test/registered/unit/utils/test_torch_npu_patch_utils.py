@@ -1,5 +1,9 @@
-import types
+# SPDX-License-Identifier: Apache-2.0
+"""The compatibility shim forwards the requested profiler replacements."""
+
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from sglang.srt.utils.torch_npu_patch_utils import apply_torch_npu_patches
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -7,34 +11,41 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-class TestTorchNpuPatchUtils(unittest.TestCase):
-    def test_apply_torch_npu_patches_uses_targeted_api_when_available(self):
-        calls = []
-        torch_npu = types.SimpleNamespace(
-            _apply_patches=lambda patches: calls.append(("_apply_patches", patches)),
-            _apply_all_patches=lambda: calls.append(("_apply_all_patches", None)),
+class TestTorchNPUPatchUtils(unittest.TestCase):
+    def test_legacy_and_relocated_apis_receive_requested_patches(self):
+        patches = [["profiler.profile", object()], ["profiler.schedule", object()]]
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                relocated = Mock()
+                module = SimpleNamespace(
+                    _apply_all_patches=Mock(),
+                    _init=SimpleNamespace(
+                        patches=SimpleNamespace(
+                            monkey_patches=SimpleNamespace(_apply_patches=relocated)
+                        )
+                    ),
+                )
+                if legacy:
+                    module._apply_patches = Mock()
+                apply_torch_npu_patches(module, patches)
+                selected = module._apply_patches if legacy else relocated
+                selected.assert_called_once_with(patches)
+                if legacy:
+                    relocated.assert_not_called()
+                module._apply_all_patches.assert_not_called()
+
+    def test_unsupported_api_is_not_silently_accepted(self):
+        for module in (SimpleNamespace(), SimpleNamespace(_apply_all_patches=Mock())):
+            with self.subTest(module=module):
+                with self.assertRaisesRegex(AttributeError, "torch_npu must provide"):
+                    apply_torch_npu_patches(module, [])
+
+    def test_replacement_failure_is_not_reported_as_missing_api(self):
+        module = SimpleNamespace(
+            _apply_patches=Mock(side_effect=AttributeError("invalid destination"))
         )
-        patches = [["profiler.profile", object()]]
-
-        apply_torch_npu_patches(torch_npu, patches)
-
-        self.assertEqual(calls, [("_apply_patches", patches)])
-
-    def test_apply_torch_npu_patches_uses_all_patches_api_when_targeted_api_missing(
-        self,
-    ):
-        calls = []
-        torch_npu = types.SimpleNamespace(
-            _apply_all_patches=lambda: calls.append("_apply_all_patches")
-        )
-
-        apply_torch_npu_patches(torch_npu, [["profiler.profile", object()]])
-
-        self.assertEqual(calls, ["_apply_all_patches"])
-
-    def test_apply_torch_npu_patches_requires_supported_api(self):
-        with self.assertRaises(AttributeError):
-            apply_torch_npu_patches(types.SimpleNamespace(), [])
+        with self.assertRaisesRegex(AttributeError, "invalid destination"):
+            apply_torch_npu_patches(module, [])
 
 
 if __name__ == "__main__":

@@ -1,26 +1,23 @@
-/**
- * @NOTE: The radix top-k core (fast_topk_cuda_tl_impl) is adapted from
- * https://github.com/tile-ai/tilelang/blob/main/examples/deepseek_v32/topk_selector.py
- * and was previously shipped as an AOT sgl-kernel op (fast_kpool_topk_transform_fused).
- * It is re-implemented here as a lightweight JIT kernel for the NSA kpool indexer:
- * select pool groups at pool granularity, expand each group to `pool_size` token
- * indices, and optionally transform those indices through a page table or ragged offset.
- *
- * The pool-level top-k value is a compile-time constant injected via -DSGL_GROUP_TOPK.
- */
-#include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice, is_type
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, RuntimeDeviceCheck
+// Radix top-k core adapted from https://github.com/tile-ai/tilelang/blob/main/examples/deepseek_v32/topk_selector.py.
+// This JIT variant adds pool expansion and page-table/ragged-offset transforms.
+#include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/utils.cuh>  // For LaunchKernel, type aliases
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
+#ifndef USE_ROCM
 #include <cuda_fp16.h>
+#else
+#include <hip/hip_fp16.h>
+#endif
 
+namespace sglang {
 namespace {
 
 #ifndef C10_LIKELY
@@ -31,13 +28,10 @@ namespace {
 #define SGL_GROUP_TOPK 256
 #endif
 
-// Compile-time pool-level top-k (number of groups selected per row).
 inline constexpr int kGroupTopK = SGL_GROUP_TOPK;
 inline constexpr int kThreadsPerBlock = 1024;
 
-// Reduced from 128KB to 32KB to improve occupancy.
-// Each radix pass needs at most ~K candidates in the threshold bin,
-// so 4K entries per round (2 rounds = 8K entries = 32KB) is sufficient.
+// Keep 4K threshold-bin candidates per round; rescan larger bins without clipping.
 inline constexpr std::size_t kSmem = 8 * 1024 * sizeof(uint32_t);  // 32KB (bytes)
 
 struct FastTopKParams {
@@ -60,10 +54,14 @@ __device__ __forceinline__ auto convert_to_uint32(float x) -> uint32_t {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+__device__ __forceinline__ auto make_topk_key(float score, int index) -> uint64_t {
+  // Unique keys resolve an overfull bin even when all scores are equal.
+  return (static_cast<uint64_t>(convert_to_uint32(score)) << 32) | ~static_cast<uint32_t>(index);
+}
+
 template <int K>
 __device__ void
 fast_topk_cuda_tl_impl(const float* __restrict__ input, int* __restrict__ index, int row_start, int length) {
-  // An optimized topk kernel copied from tilelang kernel
   // We assume length > K here, or it will crash
   int topk = K;
   constexpr auto BLOCK_SIZE = 1024;
@@ -74,14 +72,13 @@ fast_topk_cuda_tl_impl(const float* __restrict__ input, int* __restrict__ index,
   alignas(128) __shared__ int s_counter;
   alignas(128) __shared__ int s_threshold_bin_id;
   alignas(128) __shared__ int s_num_input[2];
+  alignas(128) __shared__ uint64_t s_key_prefix;
 
   auto& s_histogram = s_histogram_buf[0];
-  // allocate for two rounds
   extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
 
   const int tx = threadIdx.x;
 
-  // stage 1: 8bit coarse histogram
   if (tx < RADIX + 1) s_histogram[tx] = 0;
   __syncthreads();
 
@@ -118,11 +115,69 @@ fast_topk_cuda_tl_impl(const float* __restrict__ input, int* __restrict__ index,
 
   const auto threshold_bin = s_threshold_bin_id;
   topk -= s_histogram[threshold_bin + 1];
+  const auto num_threshold_candidates = s_histogram[threshold_bin] - s_histogram[threshold_bin + 1];
 
   if (topk == 0) {
     for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
       const auto bin = static_cast<int>(convert_to_uint8(input[idx + row_start]));
       if (bin > threshold_bin) {
+        const auto pos = ::atomicAdd(&s_counter, 1);
+        index[pos] = idx;
+      }
+    }
+    __syncthreads();
+    return;
+  } else if (num_threshold_candidates > int(SMEM_INPUT_SIZE)) {
+    // Rescan the full row only on overflow. Preserve the unsorted output contract.
+    if (tx == 0) s_key_prefix = 0;
+    __syncthreads();
+
+#pragma unroll 8
+    for (int round = 0; round < 8; ++round) {
+      if (tx < RADIX + 1) s_histogram[tx] = 0;
+      __syncthreads();
+      const auto prefix = s_key_prefix;
+      const auto offset = 56 - round * 8;
+      for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
+        const auto raw_input = input[idx + row_start];
+        if (convert_to_uint8(raw_input) != threshold_bin) continue;
+        const auto key = make_topk_key(raw_input, idx);
+        const bool prefix_matches = round == 0 || (key >> (64 - round * 8)) == prefix;
+        if (prefix_matches) ::atomicAdd(&s_histogram[(key >> offset) & 0xFF], 1);
+      }
+      __syncthreads();
+      run_cumsum();
+      if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) s_threshold_bin_id = tx;
+      __syncthreads();
+      const auto key_bin = s_threshold_bin_id;
+      topk -= s_histogram[key_bin + 1];
+      if (tx == 0) s_key_prefix = (prefix << 8) | static_cast<uint64_t>(key_bin);
+      __syncthreads();
+
+      if (topk == 0) {
+        const auto selected_prefix = s_key_prefix;
+        const auto prefix_bits = (round + 1) * 8;
+        if (tx == 0) s_counter = 0;
+        __syncthreads();
+        for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
+          const auto raw_input = input[idx + row_start];
+          const auto coarse_bin = convert_to_uint8(raw_input);
+          const auto key_prefix = make_topk_key(raw_input, idx) >> (64 - prefix_bits);
+          if (coarse_bin > threshold_bin || (coarse_bin == threshold_bin && key_prefix > selected_prefix)) {
+            const auto pos = ::atomicAdd(&s_counter, 1);
+            index[pos] = idx;
+          }
+        }
+        __syncthreads();
+        return;
+      }
+    }
+
+    const auto threshold_key = s_key_prefix;
+    if (tx == 0) s_counter = 0;
+    __syncthreads();
+    for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
+      if (make_topk_key(input[idx + row_start], idx) >= threshold_key) {
         const auto pos = ::atomicAdd(&s_counter, 1);
         index[pos] = idx;
       }
@@ -144,7 +199,6 @@ fast_topk_cuda_tl_impl(const float* __restrict__ input, int* __restrict__ index,
         index[pos] = idx;
       } else if (bin == threshold_bin) {
         const auto pos = ::atomicAdd(&s_num_input[0], 1);
-        /// NOTE: (dark) fuse the histogram computation here
         if (C10_LIKELY(pos < SMEM_INPUT_SIZE)) {
           s_input_idx[0][pos] = idx;
           const auto bin = convert_to_uint32(raw_input);
@@ -156,13 +210,11 @@ fast_topk_cuda_tl_impl(const float* __restrict__ input, int* __restrict__ index,
     __syncthreads();
   }
 
-  // stage 2: refine with 8bit radix passes
 #pragma unroll 4
   for (int round = 0; round < 4; ++round) {
     __shared__ int s_last_remain;
     const auto r_idx = round % 2;
 
-    // clip here to prevent overflow
     const auto _raw_num_input = s_num_input[r_idx];
     const auto num_input = (_raw_num_input < int(SMEM_INPUT_SIZE)) ? _raw_num_input : int(SMEM_INPUT_SIZE);
 
@@ -212,7 +264,6 @@ fast_topk_cuda_tl_impl(const float* __restrict__ input, int* __restrict__ index,
           } else {
             const auto pos = ::atomicAdd(&s_num_input[r_idx ^ 1], 1);
             if (C10_LIKELY(pos < SMEM_INPUT_SIZE)) {
-              /// NOTE: (dark) fuse the histogram computation here
               s_input_idx[r_idx ^ 1][pos] = idx;
               const auto bin = convert_to_uint32(raw_input);
               const auto sub_bin = (bin >> (offset - 8)) & 0xFF;
@@ -250,6 +301,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void kpool_topk_transform_kernel(
     const int32_t out_cols,
     const int32_t* __restrict__ page_table,
     const int64_t page_table_stride,
+    const int32_t* __restrict__ page_table_row_index,
     const int32_t* __restrict__ topk_indices_offset,
     const int32_t* __restrict__ seq_lens) {
   const auto& [input, row_starts, _, lengths, input_stride] = params;
@@ -259,7 +311,8 @@ __global__ __launch_bounds__(kThreadsPerBlock) void kpool_topk_transform_kernel(
   const auto length = lengths[bid];
   const auto score = input + bid * input_stride;
   const auto dst = dst_token_indices + bid * dst_stride;
-  const auto page_table_entry = page_table == nullptr ? nullptr : page_table + bid * page_table_stride;
+  const auto page_table_row = page_table_row_index == nullptr ? bid : static_cast<uint64_t>(page_table_row_index[bid]);
+  const auto page_table_entry = page_table == nullptr ? nullptr : page_table + page_table_row * page_table_stride;
   const auto offset = topk_indices_offset == nullptr ? 0 : topk_indices_offset[bid];
   const bool append_tail = seq_lens != nullptr;
   const auto full_pool_token_len = length * pool_size;
@@ -301,16 +354,6 @@ __global__ __launch_bounds__(kThreadsPerBlock) void kpool_topk_transform_kernel(
   }
 }
 
-template <auto* f, std::size_t kMaxDynamicSMEM>
-void setup_kernel_smem_once(host::DebugInfo where = {}) {
-  [[maybe_unused]]
-  static const auto result = [] {
-    const auto fptr = std::bit_cast<const void*>(f);
-    return ::cudaFuncSetAttribute(fptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
-  }();
-  host::RuntimeDeviceCheck(result, where);
-}
-
 template <typename T>
 const T* optional_data_ptr(const tvm::ffi::Optional<tvm::ffi::TensorView>& opt) {
   if (!opt.has_value()) {
@@ -322,15 +365,6 @@ const T* optional_data_ptr(const tvm::ffi::Optional<tvm::ffi::TensorView>& opt) 
 struct KpoolTopKTransformKernel {
   static constexpr auto kernel = kpool_topk_transform_kernel<kGroupTopK>;
 
-  // Pool-level radix top-k for the NSA kpool indexer.
-  //   score                : [B, S] strided float32 scores (one score per pool group)
-  //   lengths              : [B] int32 valid group count per row
-  //   dst_token_indices    : [B, out_cols] int32 output token indices (contiguous)
-  //   pool_size            : tokens per pool group
-  //   page_table  (opt)    : [B, P] strided int32 raw-token -> real-token map
-  //   topk_indices_offset  : [B] int32 per-row offset added to raw tokens (ragged)
-  //   row_starts  (opt)    : [B] int32 score row start offsets
-  //   seq_lens    (opt)    : [B] int32 sequence lengths; enables tail append
   static void transform(
       const tvm::ffi::TensorView score,
       const tvm::ffi::TensorView lengths,
@@ -339,33 +373,27 @@ struct KpoolTopKTransformKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_opt,
       const tvm::ffi::Optional<tvm::ffi::TensorView> topk_indices_offset_opt,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts_opt,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> seq_lens_opt) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> seq_lens_opt,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_row_index_opt) {
     using namespace host;
 
     auto B = SymbolicSize{"batch_size"};
     auto S = SymbolicSize{"score_stride"};
     auto out_cols_sym = SymbolicSize{"out_cols"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
-    TensorMatcher({B, -1})  // strided scores
-        .with_strides({S, 1})
-        .with_dtype<float>()
-        .with_device(device)
-        .verify(score);
-    TensorMatcher({B})  // lengths, contiguous int32
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(lengths);
-    TensorMatcher({B, out_cols_sym})  // output, contiguous int32
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(dst_token_indices);
+    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<float>().with_device(device).verify(score);
+    TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(lengths);
+    TensorMatcher({B, out_cols_sym}).with_dtype<int32_t>().with_device(device).verify(dst_token_indices);
 
     RuntimeCheck(pool_size > 1, "pool_size must be > 1, got ", pool_size);
     RuntimeCheck(
         !(page_table_opt.has_value() && topk_indices_offset_opt.has_value()),
         "page_table and topk_indices_offset are mutually exclusive");
+    RuntimeCheck(
+        !page_table_row_index_opt.has_value() || page_table_opt.has_value(),
+        "page_table_row_index requires page_table");
 
     const auto out_cols = static_cast<int32_t>(out_cols_sym.unwrap());
     const auto tail_cols = seq_lens_opt.has_value() ? static_cast<int32_t>(pool_size) - 1 : 0;
@@ -385,32 +413,32 @@ struct KpoolTopKTransformKernel {
     const int32_t* page_table_ptr = nullptr;
     if (page_table_opt.has_value()) {
       auto P = SymbolicSize{"page_table_stride"};
-      TensorMatcher({B, -1})  // strided page table
-          .with_strides({P, 1})
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(page_table_opt.value());
+      if (page_table_row_index_opt.has_value()) {
+        auto page_table_rows = SymbolicSize{"page_table_rows"};
+        TensorMatcher({page_table_rows, -1})
+            .with_strides({P, 1})
+            .with_dtype<int32_t>()
+            .with_device(device)
+            .verify(page_table_opt.value());
+      } else {
+        TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device).verify(
+            page_table_opt.value());
+      }
       page_table_ptr = static_cast<const int32_t*>(page_table_opt.value().data_ptr());
       page_table_stride = static_cast<int64_t>(P.unwrap());
     }
 
     if (topk_indices_offset_opt.has_value()) {
-      TensorMatcher({B})  //
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(topk_indices_offset_opt.value());
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(topk_indices_offset_opt.value());
     }
     if (row_starts_opt.has_value()) {
-      TensorMatcher({B})  //
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(row_starts_opt.value());
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(row_starts_opt.value());
     }
     if (seq_lens_opt.has_value()) {
-      TensorMatcher({B})  //
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(seq_lens_opt.value());
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(seq_lens_opt.value());
+    }
+    if (page_table_row_index_opt.has_value()) {
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(page_table_row_index_opt.value());
     }
 
     const auto params = FastTopKParams{
@@ -421,7 +449,7 @@ struct KpoolTopKTransformKernel {
         .input_stride = static_cast<int64_t>(S.unwrap()),
     };
 
-    setup_kernel_smem_once<kernel, kSmem>();
+    runtime::set_max_dynamic_smem_per_device<kernel>(device.unwrap().device_id, kSmem);
     LaunchKernel(batch_size, kThreadsPerBlock, device.unwrap(), kSmem)(
         kernel,
         params,
@@ -432,9 +460,12 @@ struct KpoolTopKTransformKernel {
         out_cols,
         page_table_ptr,
         page_table_stride,
+        optional_data_ptr<int32_t>(page_table_row_index_opt),
         optional_data_ptr<int32_t>(topk_indices_offset_opt),
         optional_data_ptr<int32_t>(seq_lens_opt));
   }
 };
 
 }  // namespace
+
+}  // namespace sglang

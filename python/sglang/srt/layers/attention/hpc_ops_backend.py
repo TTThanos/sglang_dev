@@ -11,7 +11,7 @@ token-major KV pool as a paged NHD cache ``(num_pages, page_size, num_kv_heads,
 head_dim)`` without any copy, so the only hard requirements are the kernel
 constraints:
 
-- NVIDIA Hopper or newer (sm90+)
+- NVIDIA Hopper (SM90 only; the kernels ship sm90a)
 - ``--page-size 64``
 - bf16 model dtype; bf16 or fp8_e4m3 KV cache (the FP8 path additionally
   requires the model to run the fused QKNorm+RoPE+quant+StoreKV op via
@@ -21,8 +21,8 @@ constraints:
   no logit cap, decoder-only attention
 
 Note that the HPC-Ops kernels are currently tuned primarily for H20: on other
-GPUs (H100/H200/B200, ...) the speedup over the default attention backend may
-be limited or absent.
+SM90 GPUs (H100/H200) the speedup over the default attention backend may be
+limited or absent.
 
 Enable it explicitly with ``--attention-backend hpc_ops``.
 """
@@ -34,25 +34,28 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.kernels.ops.kvcache.trtllm_mha_graph_metadata import (
+from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     update_trtllm_mha_graph_metadata,
 )
-from sglang.kernels.ops.kvcache.trtllm_mha_page_table import (
+from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
-from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
-    get_tc_piecewise_forward_context,
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+    is_in_prefill_graph_scope,
 )
-from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -67,13 +70,23 @@ _REQUIRED_PAGE_SIZE = 64
 FP8_ROPE_SUPPORTED_HEAD_CONFIGS = ((8, 1), (64, 8))
 # Minimum tokens each SM processes per task in the dynamic-scheduled decode
 # path (matches the HPC-Ops default).
-_FP8_DYNAMIC_SCHED_MIN_PROCESS_LEN = 512
+_DYNAMIC_SCHED_MIN_PROCESS_LEN = 512
 
 
 @functools.cache
 def has_hpc_ops() -> bool:
     """Return True if the ``hpc`` package (HPC-Ops) is installed."""
     return importlib.util.find_spec("hpc") is not None
+
+
+@functools.cache
+def _bf16_decode_supports_task_map() -> bool:
+    """hpc >= 6e2eced (PR #73) extends dynamic scheduling to bf16 decode."""
+    import inspect
+
+    import hpc
+
+    return "task_map" in inspect.signature(hpc.attention_decode_bf16).parameters
 
 
 class HPCOpsMetadata(msgspec.Struct):
@@ -101,7 +114,7 @@ class HPCOpsMetadata(msgspec.Struct):
     hpc_q_scale: Optional[torch.Tensor] = None
     # Split-K flag tensor for FP8 decode. shape: [bs, num_kv_heads], int32
     hpc_split_k_flag: Optional[torch.Tensor] = None
-    # Pre-scheduled decode task map (dynamic-scheduled FP8 decode); None falls
+    # Pre-scheduled decode task map (dynamic-scheduled decode); None falls
     # back to the kernel's static split-K scheduling.
     hpc_task_map: Optional[torch.Tensor] = None
 
@@ -120,6 +133,13 @@ class HPCOpsAttnBackend(AttentionBackend):
             raise ImportError(
                 "The hpc_ops attention backend requires the `hpc` package. "
                 "Install it from https://github.com/Tencent/hpc-ops"
+            )
+
+        major, minor = torch.cuda.get_device_capability()
+        if major != 9:
+            raise ValueError(
+                "The hpc_ops attention backend requires an SM90 (Hopper) GPU "
+                f"(the HPC-Ops kernels ship sm90a only), got sm{major}{minor}."
             )
 
         if model_runner.spec_algorithm.is_speculative():
@@ -145,9 +165,8 @@ class HPCOpsAttnBackend(AttentionBackend):
         self.use_fp8 = model_runner.kv_cache_dtype == torch.float8_e4m3fn
         if self.use_fp8:
             heads = (
-                model_runner.model_config.num_attention_heads
-                // model_runner.ps.tp_size,
-                model_runner.model_config.get_num_kv_heads(model_runner.ps.tp_size),
+                model_runner.model_config.num_attention_heads // get_parallel().tp_size,
+                model_runner.model_config.get_num_kv_heads(get_parallel().tp_size),
             )
             if heads not in FP8_ROPE_SUPPORTED_HEAD_CONFIGS:
                 raise ValueError(
@@ -160,8 +179,8 @@ class HPCOpsAttnBackend(AttentionBackend):
 
         config = model_runner.model_config
         head_dim = config.head_dim
-        num_q_heads = config.num_attention_heads // model_runner.ps.tp_size
-        num_kv_heads = config.get_num_kv_heads(model_runner.ps.tp_size)
+        num_q_heads = config.num_attention_heads // get_parallel().tp_size
+        num_kv_heads = config.get_num_kv_heads(get_parallel().tp_size)
         gqa_group_size = num_q_heads // num_kv_heads
         if head_dim != _SUPPORTED_HEAD_DIM or gqa_group_size not in (
             _SUPPORTED_GQA_GROUP_SIZES
@@ -173,10 +192,9 @@ class HPCOpsAttnBackend(AttentionBackend):
                 f"num_q_heads={num_q_heads}, num_kv_heads={num_kv_heads}."
             )
 
-        self.max_context_len = model_runner.model_config.context_len
-        self.max_num_pages = (
-            self.max_context_len + self.page_size - 1
-        ) // self.page_size
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
+        self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
         self.device = model_runner.device
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.token_to_kv_pool = model_runner.token_to_kv_pool
@@ -191,13 +209,15 @@ class HPCOpsAttnBackend(AttentionBackend):
         # Fallback per-tensor KV scale for checkpoints without kv scales.
         self._ones_scale = torch.ones(1, dtype=torch.float32, device=self.device)
 
-        # Dynamic-scheduled FP8 decode: the task workspace is sized by the
-        # decode CUDA-graph max batch size in init_cuda_graph_state (sizing it
-        # by the full request-pool capacity would cost hundreds of MB); eager
-        # decode batches beyond that fall back to static split-K.
+        # Dynamic-scheduled decode (fp8 always; bf16 when the installed hpc
+        # supports it): the task workspace is sized by the decode CUDA-graph
+        # max batch size in init_cuda_graph_state (sizing it by the full
+        # request-pool capacity would cost hundreds of MB); eager decode
+        # batches beyond that fall back to static split-K.
         self.num_kv_heads = num_kv_heads
-        self._fp8_task_map: Optional[torch.Tensor] = None
-        self._fp8_task_map_max_bs = 0
+        self._dynamic_sched = self.use_fp8 or _bf16_decode_supports_task_map()
+        self._decode_task_map: Optional[torch.Tensor] = None
+        self._decode_task_map_max_bs = 0
 
         # CUDA graph state (allocated in init_cuda_graph_state).
         self.decode_cuda_graph_metadata = {}
@@ -239,27 +259,26 @@ class HPCOpsAttnBackend(AttentionBackend):
             page_size=self.page_size,
         )
         if (
-            self.use_fp8
-            and self._fp8_task_map is not None
+            self._decode_task_map is not None
             and forward_batch.forward_mode.is_decode()
-            and batch_size <= self._fp8_task_map_max_bs
+            and batch_size <= self._decode_task_map_max_bs
         ):
-            metadata.hpc_task_map = self._assign_fp8_decode_tasks(
+            metadata.hpc_task_map = self._assign_decode_tasks(
                 metadata.cache_seqlens_int32
             )
         self.forward_metadata = metadata
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
-        if self.use_fp8:
+        if self._dynamic_sched:
             import hpc
 
-            self._fp8_task_map = hpc.get_attention_decode_task_workspace(
+            self._decode_task_map = hpc.get_attention_decode_task_workspace(
                 max_bs,
-                self.max_context_len,
+                self.max_kv_len,
                 self.num_kv_heads,
-                min_process_len=_FP8_DYNAMIC_SCHED_MIN_PROCESS_LEN,
+                min_process_len=_DYNAMIC_SCHED_MIN_PROCESS_LEN,
             )
-            self._fp8_task_map_max_bs = max_bs
+            self._decode_task_map_max_bs = max_bs
 
         self.decode_cuda_graph_metadata = {
             "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),
@@ -309,10 +328,10 @@ class HPCOpsAttnBackend(AttentionBackend):
             max_seq_pages=self.max_num_pages,
             page_size=self.page_size,
         )
-        if self.use_fp8 and self._fp8_task_map is not None:
+        if self._decode_task_map is not None:
             # Recorded into the decode graph, so the task map is re-populated
             # from the live seq_lens at every replay.
-            metadata.hpc_task_map = self._assign_fp8_decode_tasks(
+            metadata.hpc_task_map = self._assign_decode_tasks(
                 metadata.cache_seqlens_int32
             )
         self.forward_metadata = metadata
@@ -337,7 +356,7 @@ class HPCOpsAttnBackend(AttentionBackend):
             )
 
     def _paged_kv_buffers(self, layer: RadixAttention):
-        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         k_cache = k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
         v_cache = v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.head_dim)
         return k_cache, v_cache
@@ -375,7 +394,7 @@ class HPCOpsAttnBackend(AttentionBackend):
         head_dim]. The subsequent ``self.attn(...)`` call must pass
         ``save_kv_cache=False`` (K/V are already written here).
 
-        Under a captured prefill graph (breakable / tc_piecewise) this routes
+        Under a captured prefill graph (breakable / full) this routes
         through a graph-splitting op — like attention itself — so the Python
         Q-scale hand-off between this op and attention stays alive at replay.
 
@@ -392,29 +411,26 @@ class HPCOpsAttnBackend(AttentionBackend):
             device=qkv.device,
         )
 
-        if is_extend and get_tc_piecewise_forward_context() is not None:
-            # Captured prefill graph: run through the splitting op (eager at
-            # capture AND at replay, keeping the metadata hand-off alive).
-            if is_in_breakable_cuda_graph():
-                breakable_hpc_ops_fp8_rope_store_kv(
-                    qkv,
-                    cos_sin_cache,
-                    out_q,
-                    layer.layer_id,
-                    qk_norm_policy,
-                    q_norm_weight=q_norm_weight,
-                    k_norm_weight=k_norm_weight,
+        if (
+            is_in_prefill_graph_scope()
+            and is_extend
+            and (
+                is_in_full_prefill_graph()
+                or (
+                    is_in_breakable_cuda_graph()
+                    and forward_batch.forward_mode.is_extend_without_speculative()
                 )
-            else:
-                hpc_ops_fp8_rope_store_kv(
-                    qkv,
-                    cos_sin_cache,
-                    out_q,
-                    layer.layer_id,
-                    qk_norm_policy,
-                    q_norm_weight=q_norm_weight,
-                    k_norm_weight=k_norm_weight,
-                )
+            )
+        ):
+            self._eager_rope_store_kv(
+                qkv,
+                cos_sin_cache,
+                out_q,
+                layer,
+                qk_norm_policy,
+                q_norm_weight=q_norm_weight,
+                k_norm_weight=k_norm_weight,
+            )
         else:
             self._run_fp8_rope_store_kv(
                 layer=layer,
@@ -479,7 +495,7 @@ class HPCOpsAttnBackend(AttentionBackend):
         metadata.hpc_q_scale = q_scale
         metadata.hpc_split_k_flag = split_k_flag
 
-    def _assign_fp8_decode_tasks(self, cache_seqlens: torch.Tensor) -> torch.Tensor:
+    def _assign_decode_tasks(self, cache_seqlens: torch.Tensor) -> torch.Tensor:
         """Populate the dynamic-scheduled decode task map from live KV lengths.
 
         The scheduler pass bins every (request, kv_head, KV-tile) chunk into
@@ -494,13 +510,13 @@ class HPCOpsAttnBackend(AttentionBackend):
         # kernel launch with an invalid configuration.
         hpc.assign_attention_decode_task(
             cache_seqlens,
-            self._fp8_task_map,
+            self._decode_task_map,
             self.num_kv_heads,
             mtp=1,
             new_kv_included=True,
-            min_process_len=_FP8_DYNAMIC_SCHED_MIN_PROCESS_LEN,
+            min_process_len=_DYNAMIC_SCHED_MIN_PROCESS_LEN,
         )
-        return self._fp8_task_map
+        return self._decode_task_map
 
     def _take_fp8_scales(self, metadata: HPCOpsMetadata):
         """Pop the per-layer FP8 scales written by the fused RoPE op."""
@@ -534,7 +550,7 @@ class HPCOpsAttnBackend(AttentionBackend):
         self._check_layer_supported(layer)
 
         if save_kv_cache and k is not None:
-            self.token_to_kv_pool.set_kv_buffer(
+            self.kv_layers.layer(layer.layer_id).store(
                 layer,
                 KVWriteLoc(forward_batch.out_cache_loc),
                 k,
@@ -588,7 +604,7 @@ class HPCOpsAttnBackend(AttentionBackend):
         self._check_layer_supported(layer)
 
         if save_kv_cache and k is not None:
-            self.token_to_kv_pool.set_kv_buffer(
+            self.kv_layers.layer(layer.layer_id).store(
                 layer,
                 KVWriteLoc(forward_batch.out_cache_loc),
                 k,
@@ -619,6 +635,13 @@ class HPCOpsAttnBackend(AttentionBackend):
                 split_flag=split_k_flag,
             )
         else:
+            # Older hpc's bf16 decode has no task_map kwarg; the map is only
+            # ever assigned when the installed hpc supports it.
+            task_map_kwargs = (
+                {"task_map": metadata.hpc_task_map}
+                if metadata.hpc_task_map is not None
+                else {}
+            )
             o = hpc.attention_decode_bf16(
                 q.view(-1, layer.tp_q_head_num, layer.head_dim),
                 k_cache,
@@ -628,47 +651,41 @@ class HPCOpsAttnBackend(AttentionBackend):
                 mtp=0,
                 new_kv_included=True,
                 splitk=True,
+                **task_map_kwargs,
             )
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    @eager_on_graph
+    def _eager_rope_store_kv(
+        self,
+        qkv: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        out_q: torch.Tensor,
+        layer,
+        qk_norm_policy: int,
+        *,
+        q_norm_weight: Optional[torch.Tensor] = None,
+        k_norm_weight: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Graph-splitting wrapper for the fused QKNorm+RoPE+FP8-quant+StoreKV op.
 
-@register_custom_op(mutates_args=["out_q"])
-@register_split_op()
-def hpc_ops_fp8_rope_store_kv(
-    qkv: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
-    out_q: torch.Tensor,
-    layer_id: int,
-    qk_norm_policy: int,
-    *,
-    q_norm_weight: Optional[torch.Tensor] = None,
-    k_norm_weight: Optional[torch.Tensor] = None,
-) -> None:
-    """Graph-splitting wrapper for the fused QKNorm+RoPE+FP8-quant+StoreKV op.
+        Like ``RadixAttention._eager_attention``, this runs eagerly between captured
+        prefill-graph segments (at every replay), so the Python
+        hand-off of the dynamic Q scales to the following attention op stays
+        alive. ``out_q`` is preallocated by the captured segment and mutated in
+        place, which is what stitches the surrounding graph segments together.
+        """
+        forward_batch = get_forward_batch()
+        real_num_tokens = forward_batch.global_num_token_non_padded_cpu
 
-    Like ``unified_attention_with_output``, this runs eagerly between captured
-    prefill-graph segments (at capture and at every replay), so the Python
-    hand-off of the dynamic Q scales to the following attention op stays
-    alive. ``out_q`` is preallocated by the captured segment and mutated in
-    place, which is what stitches the surrounding graph segments together.
-    """
-    context = get_tc_piecewise_forward_context()
-    forward_batch = context.forward_batch
-    attention_layer = context.attention_layers[layer_id]
-    real_num_tokens = forward_batch.num_token_non_padded_cpu
-
-    backend = get_attn_backend()
-    backend._run_fp8_rope_store_kv(
-        layer=attention_layer,
-        forward_batch=forward_batch,
-        qkv=qkv[:real_num_tokens],
-        cos_sin_cache=cos_sin_cache,
-        q_norm_weight=q_norm_weight,
-        k_norm_weight=k_norm_weight,
-        qk_norm_policy=qk_norm_policy,
-        is_extend=True,
-        out_q=out_q[:real_num_tokens],
-    )
-
-
-breakable_hpc_ops_fp8_rope_store_kv = eager_on_graph(True)(hpc_ops_fp8_rope_store_kv)
+        get_attn_backend()._run_fp8_rope_store_kv(
+            layer=layer,
+            forward_batch=forward_batch,
+            qkv=qkv[:real_num_tokens],
+            cos_sin_cache=cos_sin_cache,
+            q_norm_weight=q_norm_weight,
+            k_norm_weight=k_norm_weight,
+            qk_norm_policy=qk_norm_policy,
+            is_extend=True,
+            out_q=out_q[:real_num_tokens],
+        )
